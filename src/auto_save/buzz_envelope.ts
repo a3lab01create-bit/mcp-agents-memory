@@ -8,6 +8,7 @@
  *   <base>플랫폼 설명서 — 매 턴 동일, ~17k자</base>
  *   <agent-instructions>…</agent-instructions>      에이전트 설정 (매 턴 동일)
  *   <core-memory>…</core-memory>                    (매 턴 동일)
+ *   (있을 때만) <team-instructions>·<huddle-instructions>·<channel-canvas>  팀·음성 회의 지시문, 채널 캔버스 정보
  *   <context>채널·프로젝트 메타 + 응답 규칙</context>
  *   <thread-context …>이전 대화 재인용</thread-context>   (DM·구버전은 conversation-context)
  *   <what-you-were-working-on>… / <buzz-event …>… / <new-message-arrived-while-you-were-working>…
@@ -38,24 +39,40 @@
  * — historyHidesTurn.
  */
 
-/** 설명서와 <context> 사이에 오는, 통째로 버리는 블록. */
-const PREAMBLE_BLOCKS = ["agent-instructions", "core-memory"];
+/**
+ * 설명서와 <context> 사이에 오는, 통째로 버리는 블록. buzz-acp 가 설명서 뒤에 붙이는 이름 전부다
+ * (`crates/buzz-acp/src/queue.rs` 의 StandingContext 목록). 모르는 이름이 하나라도 끼면 정리도
+ * 채널 읽기도 못 한다 — 관측: 캔버스가 있는 채널의 grok-cli 턴 2행이 통째로 남음(2026-12-28).
+ */
+const PREAMBLE_BLOCKS = ["agent-instructions", "team-instructions", "core-memory", "huddle-instructions", "channel-canvas"];
 
 /** 이전 대화 재인용 블록 (<context> 바로 뒤에 올 때만 이력으로 본다). */
 const HISTORY_OPEN = /^\s*<((?:thread|conversation)-context)(?:\s[^>]*)?>/;
 
+/**
+ * 이번 턴 내용을 여는 블록 이름. **아래 판정들은 전부 이 목록에서 만든다** — 한 곳만 이름을 모르면
+ * 진짜 이력 끝을 지나쳐 사람 말 속 인용을 경계로 잡는다(코디 #49: 중단 태그 두 개를 몰라 새 요청 앞부분이 잘림).
+ * buzz-acp `queue.rs` 의 format_prompt·MergeFraming 이 쓰는 이름 전부다.
+ */
+const PRIOR_BLOCKS = ["what-you-were-working-on", "previous-request-interrupted-before-completion"];
+const NEW_BLOCKS = ["new-message-arrived-while-you-were-working", "new-request-supersedes-previous"];
+const TURN_NAMES = ["buzz-events?", ...PRIOR_BLOCKS, ...NEW_BLOCKS].join("|");
+
 /** 이번 턴 내용을 여는 블록. */
-const TURN_OPEN = /^\s*<(?:what-you-were-working-on|buzz-events?|new-message-arrived-while-you-were-working)[\s>]/;
+const TURN_OPEN = new RegExp(`^\\s*<(?:${TURN_NAMES})[\\s>]`);
 
 /** 버리는 구간(설정·이력)에 이번 턴 블록이 보이면 경계를 잘못 잡은 것 — 손대지 않는다. */
-const TURN_IN_DROPPED = /(?:^|>)[ \t]*<(?:what-you-were-working-on|buzz-events?|new-message-arrived-while-you-were-working)[\s>]/m;
+const TURN_IN_DROPPED = new RegExp(`(?:^|>)[ \\t]*<(?:${TURN_NAMES})[\\s>]`, "m");
 
 /**
  * 진짜 이번 턴 블록이 여는 모양: 줄 전체가 턴 태그 하나 (줄 맨 앞, 또는 grok-cli처럼 앞 블록의 `>`
  * 바로 뒤에서 줄 끝까지). 실측: 이력 뒤 이번 턴 1,125건 전부 이 모양. 인용 글 속 언급은 대개
  * 들여쓰기·뒤에 붙은 글·이스케이프(`\"`, `\n`)가 있어 걸리지 않는다.
  */
-const TURN_LINE = /(?:^|>[ \t]*)<(?:what-you-were-working-on|buzz-events?|new-message-arrived-while-you-were-working)(?:\s[^>\n]*)?>[ \t]*\r?$/m;
+const TURN_LINE = new RegExp(`(?:^|>[ \\t]*)<(?:${TURN_NAMES})(?:\\s[^>\\n]*)?>[ \\t]*\\r?$`, "m");
+
+/** 이력 닫는 태그 바로 뒤에 **모르는** 블록이 열리는 모양(태그 하나로 줄이 끝남). sticky — 그 자리에서만 본다. */
+const BLOCK_OPENS_HERE = /\s*<[a-z][a-z-]*(?:\s[^<>\n]*)?>[ \t]*(?:\r?\n|$)/y;
 
 const CONTEXT_OPEN = /^<context>\r?\n/;
 
@@ -107,17 +124,107 @@ const QUOTE_ENTRY =
   /^\[(\d+)\] (?:([0-9a-f]{64})|.*? \(([0-9a-f]{64})\)) \((\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\): ?/;
 
 /**
- * Nostr 이벤트 꼬리표 줄 (hex 태그 배열 / 파싱 요약) — 사람 말이 아님.
- * 사람이 비슷하게 쓴 줄과 헷갈리지 않게 64자리 hex(이벤트·공개키 id)가 있어야 지운다.
+ * Nostr 이벤트 꼬리표 줄 — 버즈가 `Content:` 본문 뒤에 붙이는 `Tags: [[…]]` / `Parsed: …`. 사람 말이 아니다.
+ * **줄 전체**가 버즈가 찍는 모양이어야 한다: 앞만 맞고 뒤에 사람 말이 이어지는 줄은 꼬리표가 아니다(코디 #49).
+ * 64자리 hex(이벤트·공개키 id)가 없는 줄도 아니다. 실측(2026-12-29, 봉투 5,927행): 꼬리표 전부가 이 모양이다.
  */
-function isNostrMetaLine(line: string): boolean {
-  return (
-    (/^Tags: \[\[".*\]\]\s*$/.test(line) && /[0-9a-f]{64}/.test(line)) ||
-    // `Parsed:` 꼬리표의 키는 순서·종류가 섞인다 — 관측: `root=`, `mentions=[이름 (hex)]`,
-    // `mentions=[hex]`(이름 없는 구버전), `parent=…, root=…`(스레드 답글, 관측 4건 / 3행).
-    // 그래서 특정 키로 앵커하지 말고 **첫 키가 hex 값을 갖는 꼬리표**인지로 본다.
-    /^Parsed: (?:[a-z_]+=(?:\[(?:.*\()?)?[0-9a-f]{64})/.test(line)
-  );
+const TAGS_LINE = /^Tags: \[\[".*\]\]\s*$/;
+/** `parent=`·`root=`·`mentions=` 는 있는 것만 이 순서로 온다. 이름 없는 구버전은 `mentions=[hex]`, 옛 `e=` 도 본다. */
+const PARSED_LINE = /^Parsed: (?:[a-z_]+=[0-9a-f]{64}(?:, (?=[a-z_]+=)|\s*$))*(?:mentions=\[.*[0-9a-f]{64}\)?\])?\s*$/;
+const HEX64 = /[0-9a-f]{64}/;
+
+function isTagsLine(line: string): boolean {
+  return TAGS_LINE.test(line) && HEX64.test(line);
+}
+function isParsedLine(line: string): boolean {
+  return PARSED_LINE.test(line) && HEX64.test(line);
+}
+
+/** Tags 와 Parsed 사이에 버즈가 넣는 계획 안내 줄 (`format_event_block`, 관측 110줄). */
+const EVENT_NOTICE = /^This message (?:carries a project plan; |(?:may give|gives) you a task of |may ask you to look at )/;
+
+/** 끼어든 턴 뒤의 안내문. 중단 쪽은 두 줄이다 (`MergeFraming.closing_note`). */
+const CLOSING_NOTE =
+  /^(?:Note: A new message arrived while you were working\..*|Note: The previous request was interrupted\..*|If the new request is unrelated to the previous one, you may briefly acknowledge the interruption\.)\s*$/;
+
+/** 줄 머리의 턴 블록 닫는 태그. grok-cli 는 뒤에 다음 블록이나 안내문을 같은 줄에 잇는다. */
+const TURN_CLOSE_LINE = new RegExp(`^</(${TURN_NAMES})>(?:[ \\t]+(.*))?$`);
+const TURN_OPEN_TAG = new RegExp(`^<(${TURN_NAMES})(?:\\s([^>]*))?>\\s*$`);
+
+/**
+ * 이번 턴에서 **버즈가 붙인** 꼬리표 줄만 뺀다. 저장 본문을 바꾸는 자리라, 사람 말인지 꼬리표인지
+ * 확정할 수 있는 자리에서만 지우고 아니면 남긴다 (본문 전체에 거르개를 걸면 사람이 붙여 넣은 줄이 사라진다).
+ *
+ * 꼬리표는 이벤트의 **맨 끝**에 `Tags → (계획 안내) → Parsed` 로 한 벌만 온다. 그래서 이벤트 끝에서 위로
+ * 한 벌만 뗀다 — 사람이 똑같은 줄을 붙여 넣었어도 진짜 꼬리표가 그 아래에 있어 남는다.
+ *
+ * 이벤트 끝으로 확정하는 자리 (사람 말도 태그·구분선을 인용할 수 있으므로, 후보가 남으면 확정하지 않는다):
+ *   - 턴의 마지막 닫는 태그 앞 — 언제나 진짜다.
+ *   - 앞 블록 → 뒤 블록으로 넘어가는 자리 — 그런 자리가 턴 전체에 **하나뿐**일 때.
+ *   - `--- Event n ---` 구분선 앞 — 여는 태그의 `count` 와 구분선 수·번호가 맞을 때. 앞 블록은 count 가
+ *     없어 가를 수 없으므로 그 안쪽 이벤트들의 꼬리표는 남긴다(관측 94행 — 원문보다 덜 줄 뿐이다).
+ */
+function dropEventTails(turn: string): string {
+  const lines = turn.split("\n");
+  const drop = new Set<number>();
+  const text = (i: number) => lines[i].trim();
+  const above = (i: number, from: number) => {
+    while (i >= from && !text(i)) i--;
+    return i;
+  };
+  /** end 줄 바로 위(빈 줄 건너뜀)에서 꼬리표 한 벌을 표시한다. */
+  const dropTailAbove = (end: number, from: number) => {
+    let i = above(end - 1, from);
+    const parsed = i >= from && isParsedLine(lines[i]) ? i : -1;
+    if (parsed >= 0) i--;
+    while (i >= from && EVENT_NOTICE.test(lines[i])) i--;
+    // Parsed 는 늘 Tags 와 같이 온다(관측 6,144줄 전부) — Tags 가 없으면 버즈 꼬리표가 아니다.
+    if (i < from || !isTagsLine(lines[i])) return;
+    drop.add(i);
+    if (parsed >= 0) drop.add(parsed);
+  };
+
+  const first = lines.findIndex((line) => line.trim());
+  if (first < 0) return turn;
+  let last = lines.length - 1;
+  while (last > first && (!text(last) || CLOSING_NOTE.test(text(last)))) last--;
+  const close = TURN_CLOSE_LINE.exec(text(last));
+  if (!close || last === first || (close[2] !== undefined && !CLOSING_NOTE.test(close[2]))) return turn;
+  dropTailAbove(last, first + 1);
+
+  // 앞 블록이 있는 턴: 넘어가는 자리를 찾는다
+  const openName = TURN_OPEN_TAG.exec(text(first))?.[1];
+  let blockOpen = openName === close[1] ? first : -1;
+  if (openName && blockOpen < 0) {
+    const jumps: Array<{ closeAt: number; openAt: number }> = [];
+    for (let i = first + 1; i < last; i++) {
+      const c = TURN_CLOSE_LINE.exec(text(i));
+      if (!c || c[1] !== openName) continue;
+      let openAt = i;
+      let next = c[2]?.trim();
+      if (!next) {
+        openAt = i + 1;
+        while (openAt < last && !text(openAt)) openAt++;
+        next = text(openAt);
+      }
+      if (openAt < last && TURN_OPEN_TAG.exec(next)?.[1] === close[1]) jumps.push({ closeAt: i, openAt });
+    }
+    if (jumps.length === 1) {
+      dropTailAbove(jumps[0].closeAt, first + 1);
+      blockOpen = jumps[0].openAt;
+    }
+  }
+
+  // 여러 이벤트를 묶은 블록: count 와 구분선이 딱 맞을 때만 안쪽 이벤트 끝을 믿는다
+  if (blockOpen >= 0) {
+    const count = Number(/<[^<>]*\scount="(\d+)"[^<>]*>\s*$/.exec(text(blockOpen))?.[1] ?? NaN);
+    const marks: number[] = [];
+    for (let i = blockOpen + 1; i < last; i++) if (EVENT_BOUNDARY.test(text(i))) marks.push(i);
+    if (marks.length === count && marks.every((i, k) => text(i).startsWith(`--- Event ${k + 1} (`))) {
+      for (const i of marks.slice(1)) dropTailAbove(i, marks[0] + 1);
+    }
+  }
+  return lines.filter((_, i) => !drop.has(i)).join("\n");
 }
 
 function skipWhitespace(s: string, i: number): number {
@@ -140,9 +247,18 @@ function locateBuzzContext(text: string): { rest: string; pos: number } | null {
   for (;;) {
     const name = PREAMBLE_BLOCKS.find((b) => rest.startsWith(`<${b}>`, pos));
     if (!name) break;
-    const close = rest.indexOf(`</${name}>`, pos);
+    const closeTag = `</${name}>`;
+    const close = rest.indexOf(closeTag, pos);
     if (close < 0) return null;
-    pos = skipWhitespace(rest, close + name.length + 3);
+    // 블록 본문은 이스케이프 없이 들어온다 → 본문에 적힌 닫는 태그를 진짜로 읽으면 그 뒤 예시 <context> 의
+    // 채널이 이 턴의 자리가 된다(코디 #49). 첫 닫는 태그가 가짜면 진짜가 뒤에 있고, 진짜 뒤에는 늘 다음
+    // 블록이 열린다 → **그런 닫는 태그가 또 있으면** 어느 쪽인지 모르므로 손대지 않는다.
+    // 대화 중에 태그 이름만 언급한 글은 뒤에 블록이 안 열려서 걸리지 않는다.
+    for (let again = rest.indexOf(closeTag, close + 1); again >= 0; again = rest.indexOf(closeTag, again + 1)) {
+      BLOCK_OPENS_HERE.lastIndex = again + closeTag.length;
+      if (BLOCK_OPENS_HERE.test(rest)) return null;
+    }
+    pos = skipWhitespace(rest, close + closeTag.length);
   }
   return CONTEXT_OPEN.test(rest.slice(pos, pos + 12)) ? { rest, pos } : null;
 }
@@ -190,7 +306,13 @@ function historyBoundary(tail: string): HistoryBoundary {
        close >= 0;
        close = tail.indexOf(closeTag, close + 1), movedPast = true) {
     const turnStart = close + closeTag.length;
-    if (!TURN_OPEN.test(tail.slice(turnStart))) continue;
+    if (!TURN_OPEN.test(tail.slice(turnStart))) {
+      // 닫는 태그 뒤에 모르는 블록이 열리면 버즈가 새로 만든 턴 블록일 수 있다. 지나치면 사람 말 속
+      // 인용을 경계로 잡아 이번 턴 앞부분을 버리게 된다(코디 #49) → 경계를 모르는 것으로 본다.
+      BLOCK_OPENS_HERE.lastIndex = turnStart;
+      if (BLOCK_OPENS_HERE.test(tail)) return { kind: "unknown" };
+      continue;
+    }
     if (movedPast && historyHidesTurn(tail.slice(0, close), tail.slice(bodyStart, close))) {
       return { kind: "unknown" };
     }
@@ -233,11 +355,7 @@ export function cleanBuzzEnvelope(message: string, opts: { baseless?: boolean } 
 
     const turn = tail.slice(turnStart);
     if (!TURN_OPEN.test(turn)) return null;
-    const turnText = turn
-      .split("\n")
-      .filter((line) => !isNostrMetaLine(line))
-      .join("\n")
-      .trim();
+    const turnText = dropEventTails(turn).trim();
     if (!turnText) return null;
 
     // <context>는 원문 그대로 둔다: 몇 줄로 줄이면 태거가 채널의 프로젝트를
@@ -316,7 +434,7 @@ function historyHidesTurn(dropped: string, body: string): boolean {
  * 사람이 쓴 "Time: 3pm" 같은 줄과 헷갈리지 않게 값 모양까지 맞아야 뺀다.
  */
 const EVENT_HEADER =
-  /^(?:Event ID: [0-9a-f]{64}|Kind: \d+|Time: \d{4}-\d{2}-\d{2}T\S+|--- Event \d+ \(.*\) ---|Note: A new message arrived while you were working\..*)\s*$/;
+  /^(?:Event ID: [0-9a-f]{64}|Kind: \d+|Time: \d{4}-\d{2}-\d{2}T\S+|--- Event \d+ \(.*\) ---)\s*$/;
 
 /**
  * 봉투 래퍼 줄 — 한 줄이 통째로 여닫는 태그인 것 (`<buzz-event type="…">`, `</buzz-events>` 등).
@@ -383,6 +501,18 @@ export function buzzTurnText(message: string): string | null {
   }
 }
 
+/** 턴 블록이 닫힌 바로 뒤의 하네스 안내문만 뺀다 — 사람이 본문에 같은 말로 시작하는 줄을 쓸 수 있다 (Codi, PR #49). */
+function withoutClosingNotes(lines: string[]): string[] {
+  let afterClose = false;
+  return lines.filter((line) => {
+    const t = line.trim();
+    if (!t) return true;
+    if (afterClose && CLOSING_NOTE.test(t)) return false;
+    afterClose = TURN_CLOSE_LINE.test(t);
+    return true;
+  });
+}
+
 /**
  * 임베딩 입력용 텍스트. 정리된 버즈 턴(<context> 바로 뒤에 이번 턴 블록)이면 방 정보와
  * 이벤트 머리글(ID·종류·시각·npub/hex)을 빼고 사람 말만 남긴다. 저장 본문(message)은
@@ -400,10 +530,13 @@ export function buzzEmbeddingText(message: string): string {
     if (tail === null) return message;
     const turn = turnAfterContext(tail);
     if (turn === null) return message;
-    const text = turn
-      .split("\n")
+    const text = withoutClosingNotes(turn.split("\n"))
       .filter(
-        (line) => !EVENT_HEADER.test(line) && !isNostrMetaLine(line) && !WRAPPER_LINE.test(line.trim())
+        // 꼬리표는 여기선 자리를 안 따지고 줄 모양으로만 본다: 저장 본문은 그대로고, 줄 전체가 hash 뿐인
+        // 기계 줄은 검색에 쓸 뜻이 없다(EVENT_HEADER 와 같은 기준). 이미 정리된 글은 꼬리 자리를 알 수도 없다.
+        (line) =>
+          !EVENT_HEADER.test(line) && !isTagsLine(line) && !isParsedLine(line) &&
+          !WRAPPER_LINE.test(line.trim())
       )
       .map((line) =>
         // `$` 없이: 끝까지 되짚는 역추적을 막는다 (긴 줄에서 제곱 시간)
