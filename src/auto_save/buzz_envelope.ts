@@ -501,6 +501,18 @@ export function buzzTurnText(message: string): string | null {
   }
 }
 
+/** 턴 블록이 닫힌 바로 뒤의 하네스 안내문만 뺀다 — 사람이 본문에 같은 말로 시작하는 줄을 쓸 수 있다 (Codi, PR #49). */
+function withoutClosingNotes(lines: string[]): string[] {
+  let afterClose = false;
+  return lines.filter((line) => {
+    const t = line.trim();
+    if (!t) return true;
+    if (afterClose && CLOSING_NOTE.test(t)) return false;
+    afterClose = TURN_CLOSE_LINE.test(t);
+    return true;
+  });
+}
+
 /**
  * 임베딩 입력용 텍스트. 정리된 버즈 턴(<context> 바로 뒤에 이번 턴 블록)이면 방 정보와
  * 이벤트 머리글(ID·종류·시각·npub/hex)을 빼고 사람 말만 남긴다. 저장 본문(message)은
@@ -518,13 +530,12 @@ export function buzzEmbeddingText(message: string): string {
     if (tail === null) return message;
     const turn = turnAfterContext(tail);
     if (turn === null) return message;
-    const text = turn
-      .split("\n")
+    const text = withoutClosingNotes(turn.split("\n"))
       .filter(
         // 꼬리표는 여기선 자리를 안 따지고 줄 모양으로만 본다: 저장 본문은 그대로고, 줄 전체가 hash 뿐인
         // 기계 줄은 검색에 쓸 뜻이 없다(EVENT_HEADER 와 같은 기준). 이미 정리된 글은 꼬리 자리를 알 수도 없다.
         (line) =>
-          !EVENT_HEADER.test(line) && !CLOSING_NOTE.test(line) && !isTagsLine(line) && !isParsedLine(line) &&
+          !EVENT_HEADER.test(line) && !isTagsLine(line) && !isParsedLine(line) &&
           !WRAPPER_LINE.test(line.trim())
       )
       .map((line) =>

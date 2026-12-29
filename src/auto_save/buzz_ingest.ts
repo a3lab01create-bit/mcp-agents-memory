@@ -402,8 +402,14 @@ async function hideDeleted(targets: string[], dryRun: boolean): Promise<number> 
 
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
+/** 버즈 자리 중 채널까지 적힌 것(`buzz:…`)을 먼저, 없으면 채널을 못 읽었다는 뜻의 `buzz`. 버즈가 아니면 null. */
+function specificBuzzVenue(...venues: Array<string | null | undefined>): string | null {
+  const buzz = venues.filter((v): v is string => typeof v === "string" && v.startsWith("buzz"));
+  return buzz.find((v) => v !== "buzz") ?? buzz[0] ?? null;
+}
+
 /**
- * 봉투 행을 정리본으로 바꾼다 (원문은 raw_message, 빈 자리 칸은 채움, 봉투째 붙었던 태그는 비우고
+ * 봉투 행을 정리본으로 바꾼다 (원문은 raw_message, 빈 자리 칸과 채널을 못 읽었던 `buzz` 는 채움, 봉투째 붙었던 태그는 비우고
  * 태깅·임베딩 다시 — manage_knowledge update가 본문을 바꿀 때와 같다).
  * 그 사이 행이 바뀌었으면(이미 정리됨 등) 손대지 않는다. 콜드패스 워커가 그 행을 잡고 있으면
  * 2초만 기다리고, 넘으면 false — 다음 실행에 한다.
@@ -429,7 +435,7 @@ async function replaceWithCleaned(
       //    그리고 읽은 뒤 바뀐 행을 건드리지 않도록 message·raw 를 **둘 다** 스냅샷 비교하고
       //    (raw 는 NULL 안전 비교), is_active·NOT is_pinned 를 UPDATE 에서 다시 확인한다.
       `UPDATE memory
-          SET message = $2, raw_message = coalesce(raw_message, $3), venue = coalesce(venue, $4),
+          SET message = $2, raw_message = coalesce(raw_message, $3), venue = CASE WHEN venue = 'buzz' THEN coalesce($4, venue) ELSE coalesce(venue, $4) END,
               p_tag_id = NULL, d_tag = '{}', tag_processed = FALSE, embedding = NULL, cold_error = NULL
         WHERE id = $1 AND message = $3 AND raw_message IS NOT DISTINCT FROM $5
           AND $2 <> message AND is_active AND NOT is_pinned`,
@@ -543,9 +549,10 @@ export async function recleanEnvelopes(
     const cleaned = cleanBuzzEnvelope(r.message, { baseless: true });
     const quotes = buzzQuotedMessages(r.message);
     if (cleaned === null && quotes !== null && quotes.length === 0) continue; // 걷어낼 게 없음
-    // 이미 정리한 행은 다시 정리하지 않는다: 진짜 꼬리표가 빠진 자리에 사람이 붙여 넣은 같은 모양의 줄이
-    // 마지막 줄로 남으면, 다음 실행이 그 줄을 꼬리표로 보고 지운다.
-    if (cleaned !== null && r.raw_message && cleanBuzzEnvelope(r.raw_message, { baseless: true }) === r.message) continue;
+    // 이력이 없으면 줄어드는 건 꼬리표뿐이다. 원문이 본문보다 긴 행은 이미 정리했거나 캡처가 주입문을 뺀
+    // 것이라, 지금 마지막 줄이 진짜 꼬리표인지 사람이 붙여 넣은 줄인지 알 수 없다 → 그대로 둔다 (Codi, PR #49).
+    // (정리본을 다시 만들어 비교하는 것으로는 부족하다: codex 는 raw 에만 주입문이 있어 비교가 안 맞는다.)
+    if (quotes !== null && quotes.length === 0 && typeof r.raw_message === "string" && r.raw_message.length > r.message.length) continue;
     // 방어적 가드 (현재 코드에서는 발화하지 않는다 — 2026-10-31 확인):
     //   `cleanBuzzEnvelope` 는 결과가 입력보다 짧지 않으면 null 을 돌려준다
     //   (buzz_envelope.ts `if (cleaned.length >= message.length) return null`)
@@ -557,7 +564,7 @@ export async function recleanEnvelopes(
     if (cleaned !== null && cleaned === r.message) continue;
     // 버즈 자리만 (terminal/slack/auto 같은 다른 자리는 버즈 봉투가 아님)
     const venue =
-      [r.venue, venueFromBuzzMessage(r.message)].find((v): v is string => typeof v === "string" && v.startsWith("buzz")) ?? null;
+      specificBuzzVenue(r.venue, venueFromBuzzMessage(r.message));
     const q = (quotes ?? []).map((x) => ({ ms: Date.parse(x.time), text: norm(x.content) }));
     if (cleaned === null || quotes === null || !venue || q.some((x) => !Number.isFinite(x.ms))) {
       if (venue || looksLikeBuzzTurn(r.message)) { by.shape++; noteStuck(Number(r.id), "shape"); }

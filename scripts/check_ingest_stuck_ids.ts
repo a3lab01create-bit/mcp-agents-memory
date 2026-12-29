@@ -28,7 +28,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/db.js";
-import { cleanBuzzEnvelope } from "../src/auto_save/buzz_envelope.js";
+import { parseEntry } from "../src/auto_save/codex_capture.js";
+import { insertRawMemory } from "../src/hot_path.js";
 import { recleanEnvelopes, type StuckRow } from "../src/auto_save/buzz_ingest.js";
 
 const dbName = (await db.query("SELECT current_database() db")).rows[0].db as string;
@@ -105,17 +106,31 @@ try {
     //    slots 에 잡힌다. 안 그러면 textDiffers 가 아니라 **noRow** 로 떨어진다(실측으로 걸렸다).
     [UID, VENUE, QT_DIFF, `buzz:${PREFIX}origin`]);
 
-  // ④ 이미 정리한 행은 다시 정리하지 않는다 — 사람이 꼬리표와 똑같은 줄로 글을 끝냈을 때 그 줄이 지워지지 않게.
-  //    대조: 같은 본문이라도 원문(raw_message)이 없으면 아직 정리 전이므로 후보다.
+  // ④ 재정리가 사람이 붙여 넣은 마지막 두 줄(꼬리표와 똑같은 모양)을 지우지 않는다 — 실제 저장 경로로 넣고
+  //    두 번 돌린다. codex 는 주입문을 raw 에만 남기므로 그 모양도 같이 본다 (Codi, PR #49).
   const pasted = `Tags: [["p","${"b".repeat(64)}"]]\nParsed: root=${"b".repeat(64)}`;
-  const rawTurn = `${CTX}\n<buzz-event type="@mention">\nContent: 붙여 넣음\n${pasted}\nTags: [["p","${HEX}"]]\n</buzz-event>`;
-  const done = cleanBuzzEnvelope(rawTurn, { baseless: true });
-  assert.ok(done !== null && done.includes(pasted) && cleanBuzzEnvelope(done, { baseless: true }) !== null, "fixture: 한 번 더 정리하면 깎이는 정리본");
-  const doneId = await ins("already-clean", done);
-  const before = await recleanEnvelopes(UID, 1000, true);
-  await db.query("UPDATE memory SET raw_message = $2 WHERE id = $1", [doneId, rawTurn]);
-  const after = await recleanEnvelopes(UID, 1000, true);
-  assert.equal(before.recleaned + before.ready - (after.recleaned + after.ready), 1, "이미 정리한 행은 후보에서 빠진다");
+  const turn = `${CTX}\n<buzz-event type="@mention">\nContent: 붙여 넣음\n${pasted}\nTags: [["p","${HEX}"]]\nParsed: root=${HEX}\n</buzz-event>`;
+  const manual = `<base>\n${"설명서 ".repeat(200)}\n</base>\n<channel-canvas>\nC\n</channel-canvas>\n${turn}`;
+  const pastedIds: number[] = [];
+  for (const [k, body] of [["base", manual], ["context", turn]]) {
+    for (const [n, injected] of ["", "<recommended_plugins>p</recommended_plugins>", "<environment_context>env</environment_context>"].entries()) {
+      const line = JSON.stringify({ type: "response_item", payload: { type: "message", role: "user",
+        content: [injected, body].filter(Boolean).map((text) => ({ type: "input_text", text })) } });
+      const p = parseEntry(line, 0);
+      assert.ok(p && p.message === body, "fixture: 주입문은 본문에서 빠진다");
+      const r = await insertRawMemory({ user_id: UID, agent_platform: "codex-mcp-client", role: "user", message: p.message,
+        raw_message: p.rawMessage ?? null, external_uuid: `${PREFIX}pasted-${k}-${n}` } as Parameters<typeof insertRawMemory>[0]);
+      pastedIds.push(Number(r.id));
+    }
+  }
+  // 채널을 못 읽어 `buzz` 로만 적힌 행은 정리할 때 채널까지 채운다
+  const bareVenueId = await ins("bare-venue", turn, "claude-code", "buzz");
+  for (let i = 0; i < 2; i++) await recleanEnvelopes(UID, 1000, false);
+  const rowsOf = async (ids: number[]) => (await db.query("SELECT id, message, venue FROM memory WHERE id = ANY($1::int[]) ORDER BY id", [ids])).rows;
+  for (const r of await rowsOf(pastedIds)) assert.ok(r.message.includes(pasted), `사람 줄이 남아야 한다 (id=${r.id})`);
+  const [bare] = await rowsOf([bareVenueId]);
+  assert.ok(bare.message.includes(pasted) && !bare.message.includes(HEX), "정리 전 행은 진짜 꼬리표만 빠진다");
+  assert.equal(bare.venue, "buzz:t", "채널 이름까지 채운다");
 
   const rep = await recleanEnvelopes(UID, 1000, true);   // dryRun → 쓰기 없음
   const sample = (why: StuckRow["why"]) => rep.stuckRows.filter((r) => r.why === why);

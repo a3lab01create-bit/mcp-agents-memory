@@ -202,6 +202,18 @@ check("본문이 닫는 태그·구분선·안내문을 인용해도 사람 줄�
   assert.equal(unknown, null, "모르는 턴 블록은 보류");
 });
 
+check("본문 속 'Note: …' 줄은 임베딩에 남고, 블록 뒤 하네스 안내문만 빠진다 (Codi, PR #49)", () => {
+  const human = "Note: The previous request was interrupted. 사람이 쓴 문장이야";
+  const human2 = "Note: A new message arrived while you were working. 이것도 사람 글";
+  const one = clean(BASE, PREAMBLE, CONTEXT, `<buzz-event type="m">\nContent: hi\n${human}\n${human2}\nend\n</buzz-event>`);
+  assert.ok(one !== null && buzzEmbeddingText(one).includes(human) && buzzEmbeddingText(one).includes(human2));
+  const harness = ["Note: The previous request was interrupted. Please address the new request.",
+    "If the new request is unrelated to the previous one, you may briefly acknowledge the interruption."].join("\n");
+  const two = clean(BASE, PREAMBLE, CONTEXT, `<new-request-supersedes-previous>\nContent: ask\n</new-request-supersedes-previous>\n\n${harness}`);
+  assert.ok(two !== null && two.includes("Please address"));
+  assert.equal(buzzEmbeddingText(two), "ask");
+});
+
 check("꼬리표 사이의 계획 안내문·되풀이되는 이벤트 블록에서도 진짜 꼬리표를 뺀다 (운영에서 본 모양)", () => {
   const tags = `Tags: [["e","${HEX}","","atta-plan"]]`;
   const parsed = `Parsed: mentions=[${HEX}]`;
