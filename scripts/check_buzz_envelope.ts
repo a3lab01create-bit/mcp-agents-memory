@@ -212,6 +212,16 @@ check("본문 속 'Note: …' 줄은 임베딩에 남고, 블록 뒤 하네스 �
   const two = clean(BASE, PREAMBLE, CONTEXT, `<new-request-supersedes-previous>\nContent: ask\n</new-request-supersedes-previous>\n\n${harness}`);
   assert.ok(two !== null && two.includes("Please address"));
   assert.equal(buzzEmbeddingText(two), "ask");
+  // 닫는 태그까지 한 줄로 인용하고 바로 아래에 안내문과 같은 말을 써도 남는다. 진짜 안내문은 빠진다
+  for (const quoted of [`</buzz-event>\n${human}`, `</buzz-event>\n\n${human}\n${human2}`]) {
+    for (const tail of ["", `\n\n${harness}`]) {
+      const out = clean(BASE, PREAMBLE, CONTEXT, `<buzz-event type="m">\nContent: hi\n${quoted}\n</buzz-event>${tail}`);
+      assert.ok(out !== null);
+      const emb = buzzEmbeddingText(out);
+      assert.ok(emb.includes(human) && emb.includes(human2) === quoted.includes(human2), "사람 줄이 남는다");
+      assert.ok(!emb.includes("Please address") && !emb.includes("briefly acknowledge"), "하네스 안내문은 빠진다");
+    }
+  }
 });
 
 check("꼬리표 사이의 계획 안내문·되풀이되는 이벤트 블록에서도 진짜 꼬리표를 뺀다 (운영에서 본 모양)", () => {
