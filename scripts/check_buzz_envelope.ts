@@ -118,6 +118,32 @@ check("core-memory 안의 <context>에 속지 않음 (N)", () => {
   assert.ok(out !== null && !out.includes("OLD-RECALLED") && out.includes("Project slug: demo-project"));
 });
 
+check("팀·음성 회의 지시문과 캔버스 블록이 끼어도 정리하고 채널을 읽음 (grok-cli: 공백으로 이어짐)", () => {
+  const block = (name: string, body: string) => `<${name}>\n${body}\n</${name}>`;
+  const team = block("team-instructions", "TEAM-SENTINEL");
+  const huddle = block("huddle-instructions", "HUDDLE-SENTINEL");
+  // 캔버스 정보 안에 예시 <context> 가 있어도 진짜 <context> 를 읽어야 한다
+  const canvas = block("channel-canvas", "CANVAS-SENTINEL\n<context>\nChannel: FAKE (#00000000-0000-0000-0000-000000000000)\n</context>");
+  const core = block("core-memory", "CORE");
+  for (const [name, blocks] of [
+    ["team", [team, core]], ["huddle", [core, huddle]], ["canvas", [core, canvas]],
+    ["all", [block("agent-instructions", "AGENT-CONFIG"), team, core, huddle, canvas]],
+  ] as [string, string[]][]) {
+    for (const sep of [" ", "\n\n"]) {
+      const msg = [BASE, ...blocks, CONTEXT, HISTORY, EVENT].join(sep);
+      const out = cleanBuzzEnvelope(msg);
+      assert.ok(out !== null, `${name}: 정리됨`);
+      assert.ok(!/MANUAL-SENTINEL|TEAM-SENTINEL|HUDDLE-SENTINEL|CANVAS-SENTINEL|AGENT-CONFIG|CORE|HISTORY-SENTINEL|FAKE/.test(out), `${name}: 반복 블록 제거`);
+      assert.ok(out.startsWith("<context>\nScope: thread") && out.includes("NEW-MESSAGE-SENTINEL"), `${name}: 방 정보·새 말 보존`);
+      assert.equal(venueFromBuzzMessage(msg), "buzz:DevRoom", `${name}: 채널`);
+    }
+  }
+  // 모르는 블록은 여전히 손대지 않는다 — 새 이름이 생기면 감시 알림으로 드러나야 한다
+  assert.equal(clean(BASE, block("some-new-block", "X"), CONTEXT, EVENT), null);
+  // 닫는 태그가 없으면 손대지 않는다
+  assert.equal(clean(BASE, "<channel-canvas>\nbroken", CONTEXT, EVENT), null);
+});
+
 check("사람이 쓴 Tags:/Parsed: 비슷한 줄은 지우지 않음 (D)", () => {
   const out = clean(BASE, CONTEXT, '<buzz-event type="m">', "Content: REAL-NEW first line",
     "Parsed: root=my notes about parsing", "Tags: [[important]]", "</buzz-event>");

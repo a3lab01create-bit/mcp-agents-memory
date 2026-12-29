@@ -8,6 +8,7 @@
  *   <base>플랫폼 설명서 — 매 턴 동일, ~17k자</base>
  *   <agent-instructions>…</agent-instructions>      에이전트 설정 (매 턴 동일)
  *   <core-memory>…</core-memory>                    (매 턴 동일)
+ *   (있을 때만) <team-instructions>·<huddle-instructions>·<channel-canvas>  팀·음성 회의 지시문, 채널 캔버스 정보
  *   <context>채널·프로젝트 메타 + 응답 규칙</context>
  *   <thread-context …>이전 대화 재인용</thread-context>   (DM·구버전은 conversation-context)
  *   <what-you-were-working-on>… / <buzz-event …>… / <new-message-arrived-while-you-were-working>…
@@ -38,8 +39,12 @@
  * — historyHidesTurn.
  */
 
-/** 설명서와 <context> 사이에 오는, 통째로 버리는 블록. */
-const PREAMBLE_BLOCKS = ["agent-instructions", "core-memory"];
+/**
+ * 설명서와 <context> 사이에 오는, 통째로 버리는 블록. buzz-acp 가 설명서 뒤에 붙이는 이름 전부다
+ * (`crates/buzz-acp/src/queue.rs` 의 StandingContext 목록). 모르는 이름이 하나라도 끼면 정리도
+ * 채널 읽기도 못 한다 — 관측: 캔버스가 있는 채널의 grok-cli 턴 2행이 통째로 남음(2026-12-28).
+ */
+const PREAMBLE_BLOCKS = ["agent-instructions", "team-instructions", "core-memory", "huddle-instructions", "channel-canvas"];
 
 /** 이전 대화 재인용 블록 (<context> 바로 뒤에 올 때만 이력으로 본다). */
 const HISTORY_OPEN = /^\s*<((?:thread|conversation)-context)(?:\s[^>]*)?>/;
