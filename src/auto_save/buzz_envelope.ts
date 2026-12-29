@@ -501,16 +501,15 @@ export function buzzTurnText(message: string): string | null {
   }
 }
 
-/** 턴 블록이 닫힌 바로 뒤의 하네스 안내문만 뺀다 — 사람이 본문에 같은 말로 시작하는 줄을 쓸 수 있다 (Codi, PR #49). */
+/**
+ * 이번 턴의 **맨 끝** 닫는 태그 뒤에 붙은 하네스 안내문만 뺀다. 사람이 본문에 닫는 태그와 안내문을 그대로
+ * 인용해도 진짜 닫는 태그가 그 아래에 있어 남는다. 여러 턴이 이어진 글의 중간 안내문은 인용과 구별할 수
+ * 없어 남긴다 (Codi, PR #49 후속).
+ */
 function withoutClosingNotes(lines: string[]): string[] {
-  let afterClose = false;
-  return lines.filter((line) => {
-    const t = line.trim();
-    if (!t) return true;
-    if (afterClose && CLOSING_NOTE.test(t)) return false;
-    afterClose = TURN_CLOSE_LINE.test(t);
-    return true;
-  });
+  let end = lines.length;
+  while (end > 0 && (!lines[end - 1].trim() || CLOSING_NOTE.test(lines[end - 1].trim()))) end--;
+  return end > 0 && TURN_CLOSE_LINE.test(lines[end - 1].trim()) ? lines.slice(0, end) : lines;
 }
 
 /**
