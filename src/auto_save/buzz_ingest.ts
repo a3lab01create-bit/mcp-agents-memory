@@ -543,6 +543,9 @@ export async function recleanEnvelopes(
     const cleaned = cleanBuzzEnvelope(r.message, { baseless: true });
     const quotes = buzzQuotedMessages(r.message);
     if (cleaned === null && quotes !== null && quotes.length === 0) continue; // 걷어낼 게 없음
+    // 이미 정리한 행은 다시 정리하지 않는다: 진짜 꼬리표가 빠진 자리에 사람이 붙여 넣은 같은 모양의 줄이
+    // 마지막 줄로 남으면, 다음 실행이 그 줄을 꼬리표로 보고 지운다.
+    if (cleaned !== null && r.raw_message && cleanBuzzEnvelope(r.raw_message, { baseless: true }) === r.message) continue;
     // 방어적 가드 (현재 코드에서는 발화하지 않는다 — 2026-10-31 확인):
     //   `cleanBuzzEnvelope` 는 결과가 입력보다 짧지 않으면 null 을 돌려준다
     //   (buzz_envelope.ts `if (cleaned.length >= message.length) return null`)

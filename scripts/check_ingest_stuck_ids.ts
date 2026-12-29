@@ -28,6 +28,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/db.js";
+import { cleanBuzzEnvelope } from "../src/auto_save/buzz_envelope.js";
 import { recleanEnvelopes, type StuckRow } from "../src/auto_save/buzz_ingest.js";
 
 const dbName = (await db.query("SELECT current_database() db")).rows[0].db as string;
@@ -103,6 +104,18 @@ try {
     // 🔴 원본 조회는 `external_uuid LIKE 'buzz:%'` 를 요구한다 — 접두사를 buzz: 로 시작해야
     //    slots 에 잡힌다. 안 그러면 textDiffers 가 아니라 **noRow** 로 떨어진다(실측으로 걸렸다).
     [UID, VENUE, QT_DIFF, `buzz:${PREFIX}origin`]);
+
+  // ④ 이미 정리한 행은 다시 정리하지 않는다 — 사람이 꼬리표와 똑같은 줄로 글을 끝냈을 때 그 줄이 지워지지 않게.
+  //    대조: 같은 본문이라도 원문(raw_message)이 없으면 아직 정리 전이므로 후보다.
+  const pasted = `Tags: [["p","${"b".repeat(64)}"]]\nParsed: root=${"b".repeat(64)}`;
+  const rawTurn = `${CTX}\n<buzz-event type="@mention">\nContent: 붙여 넣음\n${pasted}\nTags: [["p","${HEX}"]]\n</buzz-event>`;
+  const done = cleanBuzzEnvelope(rawTurn, { baseless: true });
+  assert.ok(done !== null && done.includes(pasted) && cleanBuzzEnvelope(done, { baseless: true }) !== null, "fixture: 한 번 더 정리하면 깎이는 정리본");
+  const doneId = await ins("already-clean", done);
+  const before = await recleanEnvelopes(UID, 1000, true);
+  await db.query("UPDATE memory SET raw_message = $2 WHERE id = $1", [doneId, rawTurn]);
+  const after = await recleanEnvelopes(UID, 1000, true);
+  assert.equal(before.recleaned + before.ready - (after.recleaned + after.ready), 1, "이미 정리한 행은 후보에서 빠진다");
 
   const rep = await recleanEnvelopes(UID, 1000, true);   // dryRun → 쓰기 없음
   const sample = (why: StuckRow["why"]) => rep.stuckRows.filter((r) => r.why === why);
